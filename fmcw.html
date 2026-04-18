@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 雷达阵列波前几何投影仿真</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #0f172a; font-family: 'Segoe UI', sans-serif; }
+        #canvas-container { width: 100vw; height: 100vh; position: absolute; top: 0; left: 0; z-index: 1; }
+        
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; display: flex; flex-direction: column; justify-content: space-between; padding: 20px; box-sizing: border-box; }
+        
+        .panel { background: rgba(15, 23, 42, 0.85); backdrop-filter: blur(8px); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 12px; padding: 20px; color: #f8fafc; pointer-events: auto; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }
+        
+        .control-panel { position: absolute; top: 20px; right: 20px; width: 320px; }
+        .math-panel { position: absolute; bottom: 20px; left: 20px; width: 450px; }
+        
+        input[type=range] { width: 100%; accent-color: #38bdf8; margin-top: 8px; }
+        .math-text { font-family: 'Courier New', Courier, monospace; color: #38bdf8; font-size: 0.95rem; line-height: 1.6; }
+        .highlight { color: #f43f5e; font-weight: bold; } /* Red for Path Diff */
+        .vector-u { color: #4ade80; font-weight: bold; } /* Green for Wave vector */
+        .vector-p { color: #60a5fa; font-weight: bold; } /* Blue for Antenna Pos */
+    </style>
+</head>
+<body>
+
+    <div id="canvas-container"></div>
+
+    <div id="ui-layer">
+        
+        <!-- Controls -->
+        <div class="panel control-panel">
+            <h2 class="text-xl font-bold mb-4 border-b border-slate-600 pb-2 flex items-center">
+                <span class="text-sky-400 mr-2">🎛️</span> 目标入射角控制
+            </h2>
+            
+            <div class="mb-5">
+                <div class="flex justify-between text-sm font-bold text-slate-300">
+                    <span>方位角 (Azimuth)</span>
+                    <span id="valAz" class="text-sky-400">20.0°</span>
+                </div>
+                <input type="range" id="sliderAz" min="-60" max="60" value="20" step="0.5">
+                <div class="text-[10px] text-slate-500 mt-1 text-right">控制水平面 (X-Y) 入射方向</div>
+            </div>
+
+            <div>
+                <div class="flex justify-between text-sm font-bold text-slate-300">
+                    <span>俯仰角 (Elevation)</span>
+                    <span id="valEl" class="text-sky-400">15.0°</span>
+                </div>
+                <input type="range" id="sliderEl" min="-30" max="60" value="15" step="0.5">
+                <div class="text-[10px] text-slate-500 mt-1 text-right">控制垂直面 (Z) 入射方向</div>
+            </div>
+            
+            <div class="mt-4 p-3 bg-slate-800 rounded text-xs text-slate-400">
+                💡 <b>提示</b>: 使用鼠标左键拖动可 360° 旋转视角，滚轮缩放。重点观察红色的<b>垂线投影</b>。
+            </div>
+        </div>
+
+        <!-- Math & Derivation -->
+        <div class="panel math-panel">
+            <h2 class="text-lg font-bold mb-3 border-b border-slate-600 pb-2 text-sky-300">🧮 向量点乘几何验算面板</h2>
+            
+            <div class="math-text">
+                <div class="mb-2">我们选取最远端的高程天线 <b>VA12 (x=3, z=1)</b> 进行验证：</div>
+                
+                1. 目标方向向量 <span class="vector-u">u⃗</span> (绿线):<br>
+                &nbsp;&nbsp;<span class="vector-u">u⃗</span> = [sin(Az)cos(El), cos(Az)cos(El), sin(El)]<br>
+                &nbsp;&nbsp;<span class="vector-u">u⃗</span> = [<span id="m_ux"></span>, <span id="m_uy"></span>, <span id="m_uz"></span>]<br><br>
+
+                2. 天线位置向量 <span class="vector-p">p⃗</span> (蓝线):<br>
+                &nbsp;&nbsp;<span class="vector-p">p⃗</span> = [3*d, 0, 1*d]<br><br>
+
+                3. 路程差 ΔL (红色虚线投影 = <span class="vector-p">p⃗</span> · <span class="vector-u">u⃗</span>):<br>
+                &nbsp;&nbsp;ΔL = 3*d*<span id="m_ux2"></span> + 0 + 1*d*<span id="m_uz2"></span><br>
+                &nbsp;&nbsp;<b>ΔL = <span class="highlight" id="m_dl"></span> * d</b><br><br>
+
+                4. 转化为空间相位 Φ (代入 d = λ/2):<br>
+                &nbsp;&nbsp;Φ = (2π/λ) * ΔL = <span class="highlight" id="m_phi"></span> * π
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- 1. Three.js Scene Setup ---
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        // background color same as slate-900
+        scene.background = new THREE.Color('#0f172a'); 
+
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(-15, 15, 15);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        container.appendChild(renderer.domElement);
+
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.target.set(3, 0, 0); // Focus on center of array
+
+        // Lights
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        scene.add(ambientLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        dirLight.position.set(10, 20, 10);
+        scene.add(dirLight);
+
+        // Grid & Axes
+        const gridHelper = new THREE.GridHelper(40, 40, 0x334155, 0x1e293b);
+        scene.add(gridHelper);
+        
+        // Custom Axes (X:Right/Red, Y:Forward/Green, Z:Up/Blue)
+        const axesHelper = new THREE.AxesHelper(5);
+        scene.add(axesHelper);
+
+        // --- 2. Build Antenna Array (12 Virtual Antennas) ---
+        const d = 2.0; // Visual scaling factor for d = lambda/2
+        const antennas = [];
+        const sphereGeo = new THREE.SphereGeometry(0.3, 32, 32);
+        
+        // Material: Silver metallic
+        const matNormal = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.8, roughness: 0.2 });
+        // Material: Highlighted for math proof (VA12 at x=3, z=1)
+        const matHighlight = new THREE.MeshStandardMaterial({ color: 0xfca5a5, emissive: 0x991b1b });
+
+        for (let i = 0; i < 12; i++) {
+            let x_idx, z_idx;
+            if (i < 8) { x_idx = i; z_idx = 0; } // VA 1-8 (Horizontal)
+            else { x_idx = i - 8; z_idx = 1; }   // VA 9-12 (Vertical)
+
+            const mesh = new THREE.Mesh(sphereGeo, (i === 11) ? matHighlight : matNormal);
+            // Three.js coords: X is right, Y is up, Z is forward (towards screen). 
+            // We map Radar coords to Three.js coords:
+            // Radar X (Right) -> Three X
+            // Radar Y (Depth) -> Three -Z
+            // Radar Z (Up)    -> Three Y
+            mesh.position.set(x_idx * d, z_idx * d, 0); 
+            scene.add(mesh);
+            antennas.push({ mesh: mesh, x: x_idx, z: z_idx });
+        }
+
+        // --- 3. Dynamic Geometric Elements ---
+        
+        // A. Target Direction Vector (The Green Line)
+        const uMaterial = new THREE.LineBasicMaterial({ color: 0x4ade80, linewidth: 3 });
+        const uGeometry = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0), new THREE.Vector3(0,0,0)]);
+        const uLine = new THREE.Line(uGeometry, uMaterial);
+        scene.add(uLine);
+        
+        // Arrow head for u
+        const arrowHelper = new THREE.ArrowHelper(new THREE.Vector3(0,1,0), new THREE.Vector3(0,0,0), 10, 0x4ade80, 1, 0.5);
+        scene.add(arrowHelper);
+
+        // B. Antenna Position Vector (The Blue Line for VA12)
+        const pMaterial = new THREE.LineBasicMaterial({ color: 0x60a5fa, linewidth: 3 });
+        const pTarget = antennas[11].mesh.position; // VA12
+        const pGeometry = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0), pTarget]);
+        const pLine = new THREE.Line(pGeometry, pMaterial);
+        scene.add(pLine);
+
+        // C. Projection Drop Line (The Red Dashed Line)
+        const projMaterial = new THREE.LineDashedMaterial({ color: 0xf43f5e, linewidth: 2, dashSize: 0.3, gapSize: 0.2 });
+        const projGeometry = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0), new THREE.Vector3(0,0,0)]);
+        const projLine = new THREE.Line(projGeometry, projMaterial);
+        projLine.computeLineDistances(); // Required for dashed lines
+        scene.add(projLine);
+
+        // D. Wavefront Plane
+        const planeGeo = new THREE.PlaneGeometry(25, 25);
+        const planeMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.2, side: THREE.DoubleSide, depthWrite: false });
+        const wavefront = new THREE.Mesh(planeGeo, planeMat);
+        const edges = new THREE.EdgesGeometry(planeGeo);
+        const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0x38bdf8, opacity: 0.5, transparent: true }));
+        wavefront.add(line);
+        scene.add(wavefront);
+
+
+        // --- 4. Logic & Update Loop ---
+        const sliderAz = document.getElementById('sliderAz');
+        const sliderEl = document.getElementById('sliderEl');
+        const valAz = document.getElementById('valAz');
+        const valEl = document.getElementById('valEl');
+
+        function updateGeometry() {
+            const az_deg = parseFloat(sliderAz.value);
+            const el_deg = parseFloat(sliderEl.value);
+            
+            valAz.innerText = az_deg.toFixed(1) + '°';
+            valEl.innerText = el_deg.toFixed(1) + '°';
+
+            const az = az_deg * Math.PI / 180;
+            const el = el_deg * Math.PI / 180;
+
+            // 1. Calculate Unit Vector u (Radar Coords: X=Right, Y=Depth, Z=Up)
+            const u_x = Math.sin(az) * Math.cos(el);
+            const u_y = Math.cos(az) * Math.cos(el);
+            const u_z = Math.sin(el);
+
+            // Map to Three.js Coords (ThreeX = RadarX, ThreeY = RadarZ, ThreeZ = -RadarY)
+            const dir = new THREE.Vector3(u_x, u_z, -u_y).normalize();
+            
+            // Update Green Vector Line
+            const vecLength = 12;
+            const targetPos = dir.clone().multiplyScalar(vecLength);
+            uLine.geometry.setFromPoints([new THREE.Vector3(0,0,0), targetPos]);
+            arrowHelper.setDirection(dir);
+            arrowHelper.setLength(vecLength, 1, 0.5);
+
+            // Update Wavefront Plane (Positioned at target, facing origin)
+            wavefront.position.copy(targetPos);
+            wavefront.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir);
+
+            // 2. Calculate Projection for VA12
+            // The position of VA12 is pTarget
+            // Dot product gives the scalar length of projection onto dir
+            const projLength = pTarget.dot(dir);
+            
+            // The 3D coordinate of the projection point on the green line
+            const projPoint = dir.clone().multiplyScalar(projLength);
+
+            // Update Red Dashed Line (from Antenna to Projection Point)
+            // This geometrically forms the right-angle triangle!
+            projLine.geometry.setFromPoints([pTarget, projPoint]);
+            projLine.computeLineDistances();
+
+            // 3. Update Math Panel
+            document.getElementById('m_ux').innerText = u_x.toFixed(3);
+            document.getElementById('m_uy').innerText = u_y.toFixed(3);
+            document.getElementById('m_uz').innerText = u_z.toFixed(3);
+            document.getElementById('m_ux2').innerText = u_x.toFixed(3);
+            document.getElementById('m_uz2').innerText = u_z.toFixed(3);
+
+            // Math formula result: (x*u_x + z*u_z) where VA12 x=3, z=1
+            const formula_dl = (3 * u_x + 1 * u_z).toFixed(3);
+            document.getElementById('m_dl').innerText = formula_dl;
+            document.getElementById('m_phi').innerText = formula_dl; // Since phi = pi * dl_multiplier
+        }
+
+        // Event Listeners
+        sliderAz.addEventListener('input', updateGeometry);
+        sliderEl.addEventListener('input', updateGeometry);
+
+        // Animation Loop
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            
+            // Gently animate wavefront moving towards array
+            const time = Date.now() * 0.002;
+            const offset = (Math.sin(time) * 0.5 + 0.5) * 5; // oscillate 0 to 5
+            
+            // Recalculate direction based on current sliders
+            const az = parseFloat(sliderAz.value) * Math.PI / 180;
+            const el = parseFloat(sliderEl.value) * Math.PI / 180;
+            const dir = new THREE.Vector3(Math.sin(az)*Math.cos(el), Math.sin(el), -Math.cos(az)*Math.cos(el)).normalize();
+            
+            // Move plane along the vector
+            const basePos = dir.clone().multiplyScalar(12);
+            wavefront.position.copy(basePos.clone().sub(dir.clone().multiplyScalar(offset)));
+
+            renderer.render(scene, camera);
+        }
+
+        // Init
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        updateGeometry();
+        animate();
+    </script>
+</body>
+</html>

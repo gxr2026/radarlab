@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>2D CFAR 工程仿真器</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { background-color: #020617; color: #e2e8f0; font-family: system-ui; }
+        canvas { background: #000; border-radius: 4px; image-rendering: pixelated; width: 100%; height: auto; cursor: crosshair; }
+        .slider-label { display: flex; justify-between; font-size: 0.75rem; margin-bottom: 0.25rem; }
+        .legend-box { width: 12px; height: 12px; border-radius: 2px; }
+    </style>
+</head>
+<body class="p-4 md:p-8">
+    <div class="max-w-6xl mx-auto">
+        <div class="mb-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div>
+                <h1 class="text-2xl font-bold text-blue-400">2D CFAR 结构剖析演示</h1>
+                <p class="text-slate-400 text-sm italic">红色: CUT | 橙色: 保护带 (Guard) | 蓝色: 参考带 (Reference)</p>
+            </div>
+            <div class="flex gap-2">
+                <button onclick="resetData()" class="bg-slate-800 hover:bg-slate-700 px-4 py-2 rounded text-sm transition">重置信号</button>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-4 gap-8">
+            <!-- 控制面板 -->
+            <div class="lg:col-span-1 space-y-6 bg-slate-900/50 p-6 rounded-xl border border-slate-800">
+                <div>
+                    <div class="slider-label"><span>虚警概率 Pfa: 1e-<span id="pfa-show">4</span></span></div>
+                    <input type="range" id="pfa" min="2" max="7" step="1" value="4" class="w-full" oninput="update()">
+                </div>
+                <div>
+                    <div class="slider-label"><span>参考半径 (Tr): <span id="tr-show">5</span></span></div>
+                    <input type="range" id="tr" min="2" max="10" step="1" value="5" class="w-full" oninput="update()">
+                </div>
+                <div>
+                    <div class="slider-label"><span>保护半径 (Gr): <span id="gr-show">2</span></span></div>
+                    <input type="range" id="gr" min="1" max="5" step="1" value="2" class="w-full" oninput="update()">
+                </div>
+                <div class="pt-4 border-t border-slate-800">
+                    <div class="text-[10px] text-slate-500 uppercase font-bold mb-2">当前计算状态</div>
+                    <div class="space-y-1 text-xs">
+                        <div class="flex justify-between"><span>参考单元数 N:</span><span id="n-val" class="text-white">0</span></div>
+                        <div class="flex justify-between font-bold text-blue-400"><span>门限因子 α:</span><span id="alpha-val">0</span></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 画布展示 -->
+            <div class="lg:col-span-3 grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div class="space-y-2">
+                    <div class="text-xs font-bold text-slate-500 uppercase flex items-center gap-2">
+                        <div class="legend-box bg-blue-600"></div> 原始信号 (能量分布)
+                    </div>
+                    <canvas id="canvas-raw"></canvas>
+                </div>
+                <div class="space-y-2">
+                    <div class="text-xs font-bold text-slate-500 uppercase flex items-center gap-2">
+                        <div class="legend-box bg-green-500"></div> 检测掩码 (Detections)
+                    </div>
+                    <canvas id="canvas-det"></canvas>
+                </div>
+            </div>
+        </div>
+
+        <!-- 窗口结构说明图 -->
+        <div class="mt-8 bg-slate-900/80 p-6 rounded-xl border border-slate-800">
+            <h3 class="text-lg font-bold text-slate-200 mb-4">窗口逻辑可视化 (当前鼠标所在位置)</h3>
+            <div class="flex flex-col md:flex-row items-center gap-8">
+                <div id="window-preview" class="grid gap-1 border border-slate-700 p-2 bg-black"></div>
+                <div class="text-sm text-slate-400 space-y-2 max-w-md">
+                    <p><span class="text-red-500 font-bold">■ CUT (Cell Under Test):</span> 待检测的目标单元。</p>
+                    <p><span class="text-orange-400 font-bold">■ Guard (保护带):</span> 防止目标能量泄漏到参考单元，否则会抬高噪声估计。</p>
+                    <p><span class="text-blue-500 font-bold">■ Reference (参考带):</span> 用于估计局部背景噪声功率。样本数 $N$ 越多，估计越准。</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const size = 64;
+        let data = [];
+        const cRaw = document.getElementById('canvas-raw');
+        const cDet = document.getElementById('canvas-det');
+        const ctxRaw = cRaw.getContext('2d');
+        const ctxDet = cDet.getContext('2d');
+        let hoverPos = { x: 32, y: 32 };
+
+        function resetData() {
+            data = Array(size).fill(0).map(() => Array(size).fill(0).map(() => Math.random() * 20 + 10));
+            // 注入三个目标
+            addTarget(20, 20, 150);
+            addTarget(22, 21, 120); // 邻近目标
+            addTarget(45, 45, 180);
+            update();
+        }
+
+        function addTarget(x, y, p) {
+            for(let i=-1; i<=1; i++) {
+                for(let j=-1; j<=1; j++) {
+                    let r = Math.sqrt(i*i + j*j);
+                    if(x+i>=0 && x+i<size && y+j>=0 && y+j<size) data[x+i][y+j] += p * Math.exp(-r*r);
+                }
+            }
+        }
+
+        function update() {
+            const pfa = Math.pow(10, -document.getElementById('pfa').value);
+            const Tr = parseInt(document.getElementById('tr').value);
+            const Gr = parseInt(document.getElementById('gr').value);
+            
+            document.getElementById('pfa-show').innerText = document.getElementById('pfa').value;
+            document.getElementById('tr-show').innerText = Tr;
+            document.getElementById('gr-show').innerText = Gr;
+
+            const N = Math.pow(2*(Tr+Gr)+1, 2) - Math.pow(2*Gr+1, 2);
+            const alpha = N * (Math.pow(pfa, -1/N) - 1);
+
+            document.getElementById('n-val').innerText = N;
+            document.getElementById('alpha-val').innerText = alpha.toFixed(4);
+
+            draw(Tr, Gr, alpha, N);
+            drawPreview(Tr, Gr);
+        }
+
+        function draw(Tr, Gr, alpha, N) {
+            const cw = cRaw.width = cDet.width = size * 8;
+            const ch = cRaw.height = cDet.height = size * 8;
+            const step = 8;
+
+            ctxRaw.clearRect(0,0,cw,ch);
+            ctxDet.clearRect(0,0,cw,ch);
+
+            for(let i=0; i<size; i++) {
+                for(let j=0; j<size; j++) {
+                    // 原图
+                    let v = data[i][j];
+                    let color = `rgb(${v}, ${v*0.8 + 30}, ${255-v*0.5})`;
+                    ctxRaw.fillStyle = color;
+                    ctxRaw.fillRect(i*step, j*step, step, step);
+
+                    // 执行 CFAR
+                    if (i >= Tr+Gr && i < size-(Tr+Gr) && j >= Tr+Gr && j < size-(Tr+Gr)) {
+                        let sum = 0;
+                        for(let di=-(Tr+Gr); di<=(Tr+Gr); di++) {
+                            for(let dj=-(Tr+Gr); dj<=(Tr+Gr); dj++) {
+                                if(Math.abs(di) > Gr || Math.abs(dj) > Gr) {
+                                    sum += data[i+di][j+dj];
+                                }
+                            }
+                        }
+                        let noiseEst = sum / N;
+                        if (data[i][j] > noiseEst * (1 + alpha/N)) {
+                            ctxDet.fillStyle = '#4ade80';
+                            ctxDet.fillRect(i*step, j*step, step, step);
+                        }
+                    }
+                }
+            }
+        }
+
+        function drawPreview(Tr, Gr) {
+            const container = document.getElementById('window-preview');
+            const side = (Tr + Gr) * 2 + 1;
+            container.style.gridTemplateColumns = `repeat(${side}, 1fr)`;
+            let html = '';
+            for(let j=-(Tr+Gr); j<=(Tr+Gr); j++) {
+                for(let i=-(Tr+Gr); i<=(Tr+Gr); i++) {
+                    let color = 'bg-blue-600/40';
+                    if (i===0 && j===0) color = 'bg-red-500';
+                    else if (Math.abs(i)<=Gr && Math.abs(j)<=Gr) color = 'bg-orange-500/40';
+                    html += `<div class="w-4 h-4 ${color} border border-white/10"></div>`;
+                }
+            }
+            container.innerHTML = html;
+        }
+
+        resetData();
+    </script>
+</body>
+</html>
